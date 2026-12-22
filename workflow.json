@@ -1,0 +1,127 @@
+{
+  "name": "Monthly Delivery Overage Review",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": false,
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "none"
+  },
+  "nodes": [
+    {
+      "id": "071ca604-8281-4129-9d8e-000000000001",
+      "name": "Start Package Review",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "071ca604-8281-4129-9d8e-000000000002",
+      "name": "Package Settings",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        250,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const c = {\n  clientId: '',\n  month: '', // YYYY-MM\n  deliverableType: '', \n  includedUnits: null, \n  spreadsheetId: '',\n  sheetName: 'Delivery Log',\n};\nconst fail=m=>{throw Error('Package settings: '+m);};\nconst clean=x=>String(x??'').trim().normalize('NFC');\nif(!clean(c.clientId)||!clean(c.deliverableType)||!/^\\d{4}-(0[1-9]|1[0-2])$/.test(c.month)) fail('Enter a client ID, deliverable type and month in YYYY-MM format.');\nif(!Number.isSafeInteger(c.includedUnits)||c.includedUnits<0||c.includedUnits>10000) fail('Enter the monthly allowance as an integer from 0 to 10000.');\nif(!/^[A-Za-z0-9_-]{15,}$/.test(c.spreadsheetId)||!clean(c.sheetName)) fail('Enter the spreadsheet ID and delivery log tab name.');\nconst range=\"'\"+clean(c.sheetName).replace(/'/g,\"''\")+\"'!A:H\";\nconst sheetUrl='https://sheets.googleapis.com/v4/spreadsheets/'+c.spreadsheetId+'/values/'+encodeURIComponent(range)+'?valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=FORMATTED_STRING';\nreturn [{json:{clientId:clean(c.clientId),month:c.month,deliverableType:clean(c.deliverableType),includedUnits:c.includedUnits,sheetUrl}}];"
+      }
+    },
+    {
+      "id": "071ca604-8281-4129-9d8e-000000000003",
+      "name": "Read Delivery Log",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        500,
+        0
+      ],
+      "parameters": {
+        "url": "={{ $json.sheetUrl }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleSheetsOAuth2Api",
+        "options": {
+          "timeout": 12000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 1000
+    },
+    {
+      "id": "071ca604-8281-4129-9d8e-000000000004",
+      "name": "Delivery Overage Report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        750,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const c=$('Package Settings').first().json;\nconst response=$input.first().json;\nconst report=(state,message,fields={})=>[{json:{state,message,clientId:c.clientId,month:c.month,deliverableType:c.deliverableType,includedUnits:c.includedUnits,...fields}}];\nif(response.error||response.statusCode!==200) return report('ledger_unavailable','Cannot read the delivery log. Check Google Sheets access and the tab name.');\nconst data=response.body?.values;\nconst headers=['Client ID','Deliverable Type','Delivery ID','Delivery Date','Entry Type','Original ID','Status','Reference'];\nconst clean=x=>String(x??'').trim().normalize('NFC');\nif(!Array.isArray(data)||!Array.isArray(data[0])) return report('ledger_schema_error','The delivery log is empty or missing its header row.',{expectedHeaders:headers});\nconst actualHeaders=data[0].map(clean);\nif(headers.some(h=>actualHeaders.filter(x=>x===h).length!==1)) return report('ledger_schema_error','Each required header must appear once in columns A through H.',{expectedHeaders:headers});\nconst cols=headers.map(h=>actualHeaders.indexOf(h));\nconst dateOK=value=>/^\\d{4}-\\d{2}-\\d{2}$/.test(value)&&new Date(value+'T00:00:00Z').toJSON()?.slice(0,10)===value;\nconst today=$now.toISODate();\nconst knownInactive=new Set(['Draft','Cancelled','In progress']);\nconst rows=[];\nfor(const [index,row] of data.slice(1).entries()){\n if(!Array.isArray(row)||!row.some(x=>clean(x))) continue;\n const [client,type,id,date,kind,parent,status,reference]=cols.map(i=>clean(row[i]));\n rows.push({line:index+2,client,type,id,date,kind,parent,status,reference});\n}\nconst scoped=rows.filter(r=>r.client===c.clientId&&r.type===c.deliverableType);\nconst byId=new Map();\nfor(const row of scoped){\n if(!row.id)continue;\n const list=byId.get(row.id)??[];\n list.push(row);byId.set(row.id,list);\n}\nconst problems=[], delivered=[], revisions=[];\nconst issue=(r,reason)=>problems.push({row:r.line,deliveryId:r.id||null,reason});\nfor(const r of rows){\n // Blank client/type could hide a deliverable for the chosen package.\n if((r.client&&r.client!==c.clientId)||(r.type&&r.type!==c.deliverableType)||knownInactive.has(r.status))continue;\n if(!dateOK(r.date)){\n   issue(r,'Missing or invalid date. The delivery month cannot be determined.');\n   continue;\n }\n if(r.date.slice(0,7)!==c.month)continue;\n if(r.date>today){issue(r,'The delivery date is in the future. Check the date and status.');continue;}\n if(!r.client||!r.type||!r.id||!r.reference){issue(r,'Missing client ID, deliverable type, delivery ID or reference.');continue;}\n if(r.status!=='Delivered'){issue(r,'Unknown delivery status.');continue;}\n if(byId.get(r.id)?.length!==1){issue(r,'Duplicate delivery ID for this client and deliverable type.');continue;}\n if(r.kind==='New'){\n   if(r.parent){issue(r,'A new delivery cannot have an original ID. Check the entry type.');continue;}\n   delivered.push(r);\n   continue;\n }\n if(r.kind==='Revision'){\n   const candidates=byId.get(r.parent);\n   const original=candidates?.[0];\n   if(candidates?.length!==1||original.id===r.id||original.kind!=='New'||original.parent||original.status!=='Delivered'||!dateOK(original.date)||original.date>r.date||!original.reference){\n      issue(r,'A revision must reference one verified original from the same client and type delivered on or before the revision date.');continue;\n   }\n   revisions.push(r);\n   continue;\n }\n issue(r,'Unknown entry type. Use New or Revision.');\n}\nconst details={verifiedNewCount:delivered.length,verifiedRevisionCount:revisions.length};\nif(problems.length)return report('needs_review','Resolve the flagged rows before reviewing extra deliveries.',{...details,problems});\ndelivered.sort((a,b)=>a.date.localeCompare(b.date)||a.id.localeCompare(b.id)||a.line-b.line);\nconst extraCount=Math.max(0,delivered.length-c.includedUnits);\nconst boundary=extraCount>0&&c.includedUnits>0&&delivered[c.includedUnits-1].date===delivered[c.includedUnits].date;\nconst evidence=r=>({deliveryId:r.id,deliveredOn:r.date,reference:r.reference,row:r.line});\nconst candidateExtras=boundary?[]:delivered.slice(c.includedUnits).map(evidence);\nconst tiedDeliveries=boundary?delivered.filter(r=>r.date===delivered[c.includedUnits].date).map(evidence):[];\nreturn report(extraCount?'review_overage':'within_package',extraCount?(boundary?'The allowance boundary falls within a single day. Review the tied deliveries before selecting extra items.':'The monthly allowance was exceeded. Check the suggested items before billing.'):'New deliveries are within the monthly allowance.',{\n ...details,extraCount,candidateExtras,tiedDeliveries,requiresSameDayReview:boundary,\n});"
+      }
+    },
+    {
+      "id": "071ca604-8281-4129-9d8e-000000000005",
+      "name": "Setup Guide",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        -440
+      ],
+      "parameters": {
+        "width": 1050,
+        "height": 380,
+        "content": "## Monthly Delivery Overage Review\n1. Create a Delivery Log tab with the eight README headers. Give each new item and revision its own delivery ID and evidence reference.\n2. Link revisions to the original delivery, even across months. Use Delivered for completed work.\n3. Set one client, month, deliverable type and allowance in Package Settings. Connect Google Sheets and run manually.\n4. Review the evidence and same-day ties. This workflow does not issue invoices."
+      }
+    }
+  ],
+  "connections": {
+    "Start Package Review": {
+      "main": [
+        [
+          {
+            "node": "Package Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Package Settings": {
+      "main": [
+        [
+          {
+            "node": "Read Delivery Log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Delivery Log": {
+      "main": [
+        [
+          {
+            "node": "Delivery Overage Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  }
+}
